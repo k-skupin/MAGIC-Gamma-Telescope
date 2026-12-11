@@ -9,6 +9,7 @@ wheels/
 # Virtual environments
 .venv/
 .venv-dl3/
+.venv-tensorflow/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -28,6 +29,9 @@ wheels/
 # txt-Dateien
 *.txt
 
+# TensorFlow dependencies
+!/requirements-tensorflow.txt
+
 # trained models
 /models/
 *.p
@@ -37,3 +41,8 @@ wheels/
 
 # Datenwoerterbuch
 /Datenw*rterbuch.ipynb
+
+# TensorFlow and Keras
+*.keras
+*.h5
+/results/tensorflow/logs/
