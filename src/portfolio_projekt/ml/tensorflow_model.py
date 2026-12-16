@@ -1,0 +1,297 @@
+"""Reusable TensorFlow/Keras functions for gamma/hadron classification."""
+
+from time import perf_counter
+
+import numpy as np
+import pandas as pd
+
+from sklearn.metrics import roc_curve, roc_auc_score, accuracy_score
+
+from tensorflow import keras
+from tensorflow.keras import layers, regularizers
+
+
+def build_model(
+    n_features,
+    hidden_layers,
+    activation,
+    l2_strength,
+    model_name="keras_model"
+):
+    """
+    Build a fully connected neural network for binary classification.
+
+    Parameters
+    ----------
+    n_features : int
+        Number of input features.
+    hidden_layers : tuple of int
+        Number of neurons in each hidden layer.
+    activation : str
+        Activation function of the hidden layers.
+    l2_strength : float
+        Strength of L2 weight regularization.
+    model_name : str
+        Name of the Keras model.
+
+    Returns
+    -------
+    keras.Sequential
+        Uncompiled neural network.
+    """
+
+    model = keras.Sequential(name=model_name)
+
+    # Define input dimensions
+    model.add(keras.Input(shape=(n_features,)))
+
+    # Create a flexible number of fully connected hidden layers
+    for units in hidden_layers:
+        model.add(
+            layers.Dense(
+                units=units,
+                activation=activation,
+                kernel_regularizer=regularizers.L2(l2_strength)
+            )
+        )
+
+    # Sigmoid output for binary classification
+    model.add(
+        layers.Dense(
+            units=1,
+            activation="sigmoid",
+            kernel_regularizer=regularizers.L2(l2_strength)
+        )
+    )
+
+    return model
+
+def compile_model(
+    model,
+    learning_rate,
+    fpr_limits,
+    num_thresholds
+):
+    """
+    Compile a Keras model for binary gamma/hadron classification.
+
+    Parameters
+    ----------
+    model : keras.Model
+        Uncompiled neural network.
+    learning_rate : float
+        Learning rate of the Adam optimizer.
+    fpr_limits : list of float
+        Maximum false-positive rates for sensitivity evaluation.
+    num_thresholds : int
+        Number of thresholds used for approximate ROC-based metrics.
+
+    Returns
+    -------
+    keras.Model
+        Compiled neural network.
+    """
+
+    # General classification metrics
+    metrics = [
+        keras.metrics.BinaryAccuracy(
+            name="accuracy",
+            threshold=0.5
+        ),
+        keras.metrics.AUC(
+            name="roc_auc",
+            curve="ROC",
+            num_thresholds=num_thresholds
+        )
+    ]
+
+    # Domain-specific metrics: maximize TPR at predefined FPR limits
+    # Specificity corresponds to 1 - FPR.
+    for max_fpr in fpr_limits:
+        metrics.append(
+            keras.metrics.SensitivityAtSpecificity(
+                specificity=1 - max_fpr,
+                num_thresholds=num_thresholds,
+                name=f"tpr_at_fpr_{round(max_fpr * 100):03d}"
+            )
+        )
+
+    # Configure optimizer, loss function and evaluation metrics
+    model.compile(
+        optimizer=keras.optimizers.Adam(
+            learning_rate=learning_rate
+        ),
+        loss=keras.losses.BinaryCrossentropy(from_logits=False),
+        metrics=metrics
+    )
+
+    return model
+
+def create_callbacks(
+    monitor,
+    mode,
+    patience,
+    min_delta,
+    restore_best_weights,
+    verbose=1
+):
+    """
+    Create callbacks for monitoring neural network training.
+
+    Parameters
+    ----------
+    monitor : str
+        Metric monitored during training.
+    mode : str
+        Optimization direction ("min" or "max").
+    patience : int
+        Number of epochs without improvement before stopping.
+    min_delta : float
+        Minimum change considered an improvement.
+    restore_best_weights : bool
+        Restore model weights from the best monitored epoch.
+    verbose : int
+        Verbosity level of early stopping.
+
+    Returns
+    -------
+    list
+        List of Keras callbacks.
+    """
+
+    # Configure early stopping according to the experiment objective
+    early_stopping = keras.callbacks.EarlyStopping(
+        monitor=monitor,
+        mode=mode,
+        patience=patience,
+        min_delta=min_delta,
+        restore_best_weights=restore_best_weights,
+        verbose=verbose
+    )
+
+    # Terminate training if the loss becomes NaN or infinite
+    terminate_on_nan = keras.callbacks.TerminateOnNaN()
+
+    return [early_stopping, terminate_on_nan]
+
+def train_model(
+    model,
+    features_train,
+    target_train,
+    features_val,
+    target_val,
+    epochs,
+    batch_size,
+    shuffle,
+    callbacks,
+    verbose=2
+):
+    """
+    Train a compiled Keras model and record training history.
+
+    Parameters
+    ----------
+    model : keras.Model
+        Compiled neural network.
+    features_train : array-like
+        Preprocessed training features.
+    target_train : array-like
+        Training target values.
+    features_val : array-like
+        Preprocessed validation features.
+    target_val : array-like
+        Validation target values.
+    epochs : int
+        Maximum number of training epochs.
+    batch_size : int
+        Number of samples per batch.
+    shuffle : bool
+        Shuffle training samples before each epoch.
+    callbacks : list
+        Callbacks used during training.
+    verbose : int
+        Verbosity level of training output.
+
+    Returns
+    -------
+    history_df : pd.DataFrame
+        Recorded training and validation metrics per epoch.
+    training_time : float
+        Total training duration in seconds.
+    """
+
+    time_start = perf_counter()
+
+    # Train the model and record metrics for each epoch
+    history = model.fit(
+        features_train,
+        target_train,
+        validation_data=(features_val, target_val),
+        epochs=epochs,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        callbacks=callbacks,
+        verbose=verbose
+    )
+
+    training_time = perf_counter() - time_start
+
+    # Convert training history into a DataFrame
+    history_df = pd.DataFrame(history.history)
+
+    # Use epoch numbers starting at 1
+    history_df.index = [epoch + 1 for epoch in history.epoch]
+    history_df.index.name = "Epoch"
+
+    return history_df, training_time
+
+def evaluate_model(
+    model,
+    features,
+    target,
+    fpr_limits
+):
+    """
+    Evaluate a trained binary classification model using
+    exact ROC-based performance metrics.
+
+    Parameters
+    ----------
+    model : keras.Model
+        Trained neural network.
+    features : array-like
+        Preprocessed input features.
+    target : array-like
+        True binary target values.
+    fpr_limits : list of float
+        Maximum false-positive rates for sensitivity evaluation.
+
+    Returns
+    -------
+    pd.Series
+        Accuracy, ROC-AUC and TPR at the specified FPR limits.
+    """
+
+    # Generate continuous gamma scores
+    scores = model.predict(features, verbose=0).ravel()
+
+    # Calculate the empirical ROC curve using all threshold points
+    fpr, tpr, _ = roc_curve(
+        target,
+        scores,
+        drop_intermediate=False
+    )
+
+    # Calculate general classification metrics
+    results = {
+        "Accuracy": accuracy_score(target, scores > 0.5),
+        "ROC-AUC": roc_auc_score(target, scores)
+    }
+
+    # Determine the maximum TPR satisfying each FPR constraint
+    for max_fpr in fpr_limits:
+        results[f"TPR @ FPR ≤ {max_fpr:.0%}"] = np.max(
+            tpr[fpr <= max_fpr]
+        )
+
+    return pd.Series(results)
