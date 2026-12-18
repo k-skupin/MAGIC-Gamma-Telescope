@@ -16,46 +16,52 @@ def build_model(
     hidden_layers,
     activation,
     l2_strength,
-    model_name="keras_model"
+    model_name="keras_model",
+    dropout_rate=0.0,
+    use_batch_norm=False
 ):
-    """
-    Build a fully connected neural network for binary classification.
+    """Build a neural network for binary classification
+    with optional L2, dropout and batch normalization.
 
-    Parameters
-    ----------
-    n_features : int
-        Number of input features.
-    hidden_layers : tuple of int
-        Number of neurons in each hidden layer.
-    activation : str
-        Activation function of the hidden layers.
-    l2_strength : float
-        Strength of L2 weight regularization.
-    model_name : str
-        Name of the Keras model.
+    Args:
+        n_features (int): Number of input features.
+        hidden_layers (tuple): Number of neurons per hidden layer.
+        activation (str): Activation function of hidden layers.
+        l2_strength (float): L2 regularization strength.
+        model_name (str): Name of the model.
+        dropout_rate (float): Fraction of neurons dropped during training.
+        use_batch_norm (bool): Enable batch normalization.
 
-    Returns
-    -------
-    keras.Sequential
-        Uncompiled neural network.
+    Returns:
+        keras.Model: Uncompiled neural network.
     """
 
     model = keras.Sequential(name=model_name)
 
-    # Define input dimensions
+    # Input layer
     model.add(keras.Input(shape=(n_features,)))
 
-    # Create a flexible number of fully connected hidden layers
+    # Hidden layers
     for units in hidden_layers:
+
         model.add(
             layers.Dense(
                 units=units,
-                activation=activation,
+                activation=None if use_batch_norm else activation,
                 kernel_regularizer=regularizers.L2(l2_strength)
             )
         )
 
-    # Sigmoid output for binary classification
+        # Optional batch normalization before activation
+        if use_batch_norm:
+            model.add(layers.BatchNormalization())
+            model.add(layers.Activation(activation))
+
+        # Optional dropout after activation
+        if dropout_rate > 0:
+            model.add(layers.Dropout(rate=dropout_rate))
+
+    # Output layer for binary classification
     model.add(
         layers.Dense(
             units=1,
