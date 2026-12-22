@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from sklearn.metrics import roc_curve, roc_auc_score, accuracy_score
+from sklearn.preprocessing import StandardScaler
 
 from tensorflow import keras
 from tensorflow.keras import layers, regularizers
@@ -301,3 +302,178 @@ def evaluate_model(
         )
 
     return pd.Series(results)
+
+def cross_validate_model(
+    features,
+    target,
+    cv_splits,
+    hidden_layers,
+    activation,
+    l2_strength,
+    dropout_rate,
+    use_batch_norm,
+    learning_rate,
+    fpr_limits,
+    num_thresholds,
+    epochs=500,
+    batch_size=200,
+    patience=20,
+    use_adaptive_lr=False,
+    seed=42,
+    verbose=1
+):
+    """Evaluate a Keras model configuration using predefined
+    cross-validation partitions.
+
+    Feature scaling and model training are performed independently
+    within each fold to prevent data leakage.
+
+    Returns:
+        pd.DataFrame: Training and evaluation metrics for each fold.
+    """
+
+    target = np.asarray(target).ravel()
+    fold_results = []
+
+    for split in cv_splits:
+
+        fold = split["fold"]
+
+        if verbose:
+            print(f"\n========== Fold {fold} ==========")
+
+        # Extract indices for the three data partitions
+        fit_idx = split["fit_idx"]
+        stop_idx = split["stop_idx"]
+        eval_idx = split["eval_idx"]
+
+        # Extract unscaled features
+        features_fit = features.iloc[fit_idx]
+        features_stop = features.iloc[stop_idx]
+        features_eval = features.iloc[eval_idx]
+
+        # Extract target values
+        target_fit = target[fit_idx].astype(np.float32)
+        target_stop = target[stop_idx].astype(np.float32)
+        target_eval = target[eval_idx].astype(np.float32)
+
+        # Fit scaler exclusively on model fitting data
+        scaler = StandardScaler()
+
+        features_fit_scaled = scaler.fit_transform(
+            features_fit
+        ).astype(np.float32)
+
+        features_stop_scaled = scaler.transform(
+            features_stop
+        ).astype(np.float32)
+
+        features_eval_scaled = scaler.transform(
+            features_eval
+        ).astype(np.float32)
+
+        # Reset Keras state and random seeds
+        keras.backend.clear_session()
+        keras.utils.set_random_seed(seed + fold)
+
+        # Initialize a new model for each fold
+        model = build_model(
+            n_features=features.shape[1],
+            hidden_layers=hidden_layers,
+            activation=activation,
+            l2_strength=l2_strength,
+            model_name=f"keras_cv_fold_{fold}",
+            dropout_rate=dropout_rate,
+            use_batch_norm=use_batch_norm
+        )
+
+        # Compile model
+        model = compile_model(
+            model=model,
+            learning_rate=learning_rate,
+            fpr_limits=fpr_limits,
+            num_thresholds=num_thresholds
+        )
+
+        # Create new callbacks for each fold
+        callbacks = create_callbacks(
+            monitor="val_loss",
+            mode="min",
+            patience=patience,
+            min_delta=0.0,
+            restore_best_weights=True,
+            verbose=0
+        )
+
+        # Optional adaptive learning rate scheduling
+        if use_adaptive_lr:
+
+            reduce_lr = keras.callbacks.ReduceLROnPlateau(
+                monitor="val_loss",
+                mode="min",
+                factor=0.5,
+                patience=5,
+                min_delta=1e-4,
+                min_lr=1e-5,
+                verbose=0
+            )
+
+            callbacks.insert(0, reduce_lr)
+
+        # Train model using separate early stopping data
+        history, training_time = train_model(
+            model=model,
+            features_train=features_fit_scaled,
+            target_train=target_fit,
+            features_val=features_stop_scaled,
+            target_val=target_stop,
+            epochs=epochs,
+            batch_size=batch_size,
+            shuffle=True,
+            callbacks=callbacks,
+            verbose=0
+        )
+
+        # Evaluate restored model on training data
+        metrics_train = evaluate_model(
+            model=model,
+            features=features_fit_scaled,
+            target=target_fit,
+            fpr_limits=fpr_limits
+        )
+
+        # Evaluate restored model on independent fold data
+        metrics_eval = evaluate_model(
+            model=model,
+            features=features_eval_scaled,
+            target=target_eval,
+            fpr_limits=fpr_limits
+        )
+
+        # Store evaluation metrics and training information
+        fold_results.append({
+            "Fold": fold,
+            "Completed epochs": len(history),
+            "Best epoch": history["val_loss"].idxmin(),
+            "Training time (s)": training_time,
+            **metrics_eval.to_dict(),
+            **{
+                f"Training {metric}": score
+                for metric, score in metrics_train.items()
+            }
+        })
+
+        if verbose:
+
+            primary_score = metrics_eval["TPR @ FPR ≤ 5%"]
+
+            print(f"Completed epochs: {len(history)}")
+            print(f"Evaluation ROC-AUC: {metrics_eval['ROC-AUC']:.4f}")
+            print(f"Evaluation TPR @ FPR ≤ 5%: {primary_score:.4f}")
+            print(f"Training time: {training_time:.2f} s")
+
+        # Release fold model
+        del model
+
+    # Return results for all folds
+    return pd.DataFrame(fold_results).set_index("Fold")
